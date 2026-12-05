@@ -1,18 +1,18 @@
 {
   "translationVersion": "1.0.8",
-  "lastSyncedAt": "2026-11-25T19:40:00.904Z",
+  "lastSyncedAt": "2026-12-05T09:58:25.480Z",
   "qqxpee": {
     "repo": "qqxpee/antigravity2-cn",
-    "sha": "1f4e9eabac0b4d531fd1acec910efded71dcb8ed",
+    "sha": "821c1614cb93087dda9ac4b00dae546b82a6b9f4",
     "engineHashes": {
+      "localization_engine.js": "eece14a5078fe914750a133b6207f34b8d10b3aaacb05a6e11aa89c3e927b8f2",
+      "src/preload_runtime.js": "7e36e03a3a5770b63125a6cd77825eb3aad6f2dafbca43201c6f9b2bffab77d1",
       "src/asar_patcher.js": "33d7e0229e6c08c91d18a82056a3cc3e2d1c4c35e57ab04fe42bbbe688a64cf3",
-      "src/main_patches.js": "01b0e2ad913decb30c078f0d27524c00839f2a1848cae1dddca74c867fd56587",
-      "localization_engine.js": "3f06f6a42ea0dbaa7c719f8565af4763371b4fc719972438a066d2df97efffcf",
-      "src/preload_runtime.js": "fb484a5fd19453aacfd780b2738ccdd5c2bb93f2fb3cf1248cc4c1770c583037"
+      "src/main_patches.js": "4e198092e44e745d4a506926ce71f3c0971d9201b56332fff433e7a41d1e5f4e"
     }
   },
   "atonnyshen": {
     "repo": "atonnyshen/antigravity2-TW",
-    "sha": "d530037fab5efa303dc0be7ff149812b01d4bc5f"
+    "sha": "06ed21f749f03a4f402092278988e5c7ae4a5593"
   }
 }
