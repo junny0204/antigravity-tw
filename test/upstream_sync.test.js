@@ -227,3 +227,33 @@ test('mergeDictionaries applies personal overrides and allowForbiddenTerms BEFOR
     assert.equal(res.mergedTw['common.json']['GPU Renderer'], 'GPU 渲染器');
     assert.equal(res.mergedTw['common.json']['Custom Widget'], '自訂元件');
 });
+
+test('mergeDictionaries dynamically discovers versioned page_v*.json files and deduplicates against qqxpee', () => {
+    const res = mergeDictionaries({
+        atonnyshen: {
+            dicts: {
+                'common.json': {},
+                'page_v242.json': { 'Microphone access denied.': '麦克风访问权限已被拒绝。' }
+            },
+            dictsTw: {
+                'common.json': {},
+                'page_v242.json': { 'Microphone access denied.': '麥克風存取權限已遭拒絕。' }
+            }
+        },
+        qqxpee: {
+            dicts: {
+                'common.json': {},
+                'page_main.json': { 'Microphone access denied.': '麦克风访问权限已被拒绝。' }
+            },
+            dictsTw: {
+                'common.json': {},
+                'page_main.json': { 'Microphone access denied.': '麥克風存取權限已被拒絕。' }
+            }
+        },
+        glossary: { exactReplacements: [], regexReplacements: [] },
+        overrides: { allowForbiddenTerms: [], termReplacements: {}, exactOverrides: {} }
+    });
+    assert.equal(res.skippedNeedsReview.length, 0, 'atonnyshen page_v242.json entry must deduplicate qqxpee passive-voice duplicate');
+    assert.equal(res.mergedTw['page_v242.json']['Microphone access denied.'], '麥克風存取權限已遭拒絕。');
+    assert.equal('Microphone access denied.' in (res.mergedTw['page_main.json'] || {}), false);
+});

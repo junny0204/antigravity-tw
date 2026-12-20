@@ -84,7 +84,7 @@ test('FastPick and split text nodes are properly localized', () => {
         nodeType: 1,
         tagName: 'DIV',
         textContent: 'Show 10 more...',
-        childNodes: [tc1, tc2],
+        childNodes: [tc1, { nodeType: 3, nodeValue: '10' }, tc2],
         getAttribute: () => null,
         closest: () => false,
         getRootNode: () => ({})
@@ -937,7 +937,7 @@ test('quota limits, combined reset strings, region eligibility notices, and v2.3
     assert.equal(tx("Couldn't disconnect GitHub: token expired"), '無法中斷 GitHub 的連線：token expired');
     assert.equal(tx('Failed to load page 2: timeout'), '載入頁面 2 失敗：timeout');
     assert.equal(tx('More options for Plugins'), 'Plugins 的更多選項');
-    assert.equal(tx('Opens the New Conversation screen for this project'), '開啟此 專案 的新對話畫面');
+    assert.equal(tx('Opens the New Conversation screen for this project'), '開啟此專案的新對話畫面');
     assert.equal(tx('Replaced by newer request'), '已由較新的請求取代');
 
     // v2.34.0 server-returned RPC & model picker / quota strings
@@ -1154,14 +1154,17 @@ test('v2.35.0 new dictionary entries and declarative dynamic rules translate cle
         ['Available AI Credits: 1,250', '可用 AI 點數：1,250'],
         ['All file write permissions will be revoked. The plugin will ask before doing this again.', '將撤銷全部 file write permissions。外掛程式在再次執行此操作前會先徵求您的同意。'],
         ['Dismiss: Plugin update', '關閉：Plugin update'],
-        ['Move to Resolved', '移至 已解決'],
-        ['Move to Archived', '移至 已封存'],
-        ['New Conversation...', '新增 對話...'],
+        ['Move to Resolved', '移至已解決'],
+        ['Move to Archived', '移至已封存'],
+        ['New Conversation...', '新增對話...'],
         ['No matching languages for "xyz"', '找不到與「xyz」相符的語言'],
-        ['Remove from Inbox', '從 收件匣 移除'],
-        ['Remove from Folder', '從 資料夾 移除'],
+        ['Remove from Inbox', '從收件匣移除'],
+        ['Remove from Folder', '從資料夾移除'],
         ['Revoke all: GitHub', '全部撤銷：GitHub'],
-        ['Revoke: Edit files', '撤銷：Edit files']
+        ['Revoke: Edit files', '撤銷：Edit files'],
+        ['Voice mode · Expires Dec 31 (5d left)', '語音模式 · 到期日：Dec 31（剩餘 5 天）'],
+        ['Weekly limit · Expires Jan 5 (3d left)', '每週上限 · 到期日：Jan 5（剩餘 3 天）'],
+        ['Microphone access for this SSH host was denied. Quit and reopen the app to be asked again.', '此 SSH 主機的麥克風存取權限已遭拒絕。請結束並重新開啟應用程式以再次詢問。']
     ];
     for (const [input, expected] of cases) {
         const node = makeMiniText(input);

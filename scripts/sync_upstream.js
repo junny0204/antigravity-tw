@@ -34,6 +34,7 @@ const ENGINE_WATCH_FILES = [
     'src/main_patches.js',
     'src/preload_runtime.js'
 ];
+const SAFE_DICT_FILENAME_RE = /^[A-Za-z0-9_-]+\.json$/;
 const DICT_FILES = [
     'common.json',
     'menu_nav.json',
@@ -42,6 +43,53 @@ const DICT_FILES = [
     'page_mcp_knowledge.json',
     'page_settings.json'
 ];
+
+function sortDictFiles(names) {
+    const baseOrder = new Map(DICT_FILES.map((name, idx) => [name, idx]));
+    return Array.from(new Set(names.filter(n => typeof n === 'string' && SAFE_DICT_FILENAME_RE.test(n))))
+        .sort((a, b) => {
+            const ai = baseOrder.has(a) ? baseOrder.get(a) : DICT_FILES.length;
+            const bi = baseOrder.has(b) ? baseOrder.get(b) : DICT_FILES.length;
+            if (ai !== bi) return ai - bi;
+            return a.localeCompare(b);
+        });
+}
+
+function collectDictFiles(...sources) {
+    const names = [];
+    for (const src of sources) {
+        if (!src || typeof src !== 'object') continue;
+        if (src.dicts && typeof src.dicts === 'object') names.push(...Object.keys(src.dicts));
+        if (src.dictsTw && typeof src.dictsTw === 'object') names.push(...Object.keys(src.dictsTw));
+    }
+    return sortDictFiles(names.length > 0 ? names : DICT_FILES);
+}
+
+function listLocalDictFiles(dir) {
+    const found = [];
+    for (const folder of ['dicts', 'dicts_tw']) {
+        const fp = path.join(dir, folder);
+        if (!fs.existsSync(fp)) continue;
+        for (const name of fs.readdirSync(fp)) {
+            if (SAFE_DICT_FILENAME_RE.test(name)) found.push(name);
+        }
+    }
+    return sortDictFiles(found.length > 0 ? found : DICT_FILES);
+}
+
+async function listGitHubDictFiles(repoSlug, sha) {
+    try {
+        const [scList, twList] = await Promise.all([
+            fetchJson(`https://api.github.com/repos/${repoSlug}/contents/dicts?ref=${encodeURIComponent(sha)}`),
+            fetchJson(`https://api.github.com/repos/${repoSlug}/contents/dicts_tw?ref=${encodeURIComponent(sha)}`)
+        ]);
+        const scSet = new Set(Array.isArray(scList) ? scList.filter(e => e && e.type === 'file' && SAFE_DICT_FILENAME_RE.test(e.name)).map(e => e.name) : []);
+        const twSet = new Set(Array.isArray(twList) ? twList.filter(e => e && e.type === 'file' && SAFE_DICT_FILENAME_RE.test(e.name)).map(e => e.name) : []);
+        const shared = Array.from(scSet).filter(name => twSet.has(name));
+        if (shared.length > 0) return sortDictFiles(shared);
+    } catch {}
+    return [...DICT_FILES];
+}
 const RESERVED_SLASH_COMMANDS = new Set([
     'goal', 'swarm', 'boost', 'egm-boost', 'learn', 'compact', 'btw', 'grill-me', 'teamwork',
     'schedule', 'plan', 'browser', 'automation', 'plugin', 'clear', 'help', 'init', 'review',
@@ -163,9 +211,10 @@ async function fetchText(url) {
 }
 
 async function loadUpstreamFromLocal(dir, { includeEngineHashes = false, includeRules = false } = {}) {
+    const dictFiles = listLocalDictFiles(dir);
     const dicts = {};
     const dictsTw = {};
-    for (const file of DICT_FILES) {
+    for (const file of dictFiles) {
         const scPath = path.join(dir, 'dicts', file);
         const twPath = path.join(dir, 'dicts_tw', file);
         dicts[file] = fs.existsSync(scPath) ? JSON.parse(fs.readFileSync(scPath, 'utf8')) : {};
@@ -199,10 +248,11 @@ async function loadUpstreamFromGitHub(repoSlug, branch = 'main', { includeEngine
     const commitInfo = await fetchJson(`https://api.github.com/repos/${repoSlug}/commits/${encodeURIComponent(branch)}`);
     const sha = commitInfo.sha;
     const rawBase = `https://raw.githubusercontent.com/${repoSlug}/${sha}`;
+    const dictFiles = await listGitHubDictFiles(repoSlug, sha);
 
     const dicts = {};
     const dictsTw = {};
-    await Promise.all(DICT_FILES.map(async (file) => {
+    await Promise.all(dictFiles.map(async (file) => {
         const [scText, twText] = await Promise.all([
             fetchText(`${rawBase}/dicts/${file}`),
             fetchText(`${rawBase}/dicts_tw/${file}`)
@@ -287,6 +337,7 @@ function mergeRuntimeRules(currentRules, upstreamRules, overrides = null) {
 }
 
 function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
+    const dictFiles = collectDictFiles(atonnyshen, qqxpee);
     const mergedSc = {};
     const mergedTw = {};
     const seenRaw = new Set();
@@ -294,13 +345,13 @@ function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
     const addedFromQqxpee = [];
     const skippedNeedsReview = [];
 
-    for (const file of DICT_FILES) {
+    for (const file of dictFiles) {
         mergedSc[file] = {};
         mergedTw[file] = {};
     }
 
-    // Pass 1: Curated Taiwan localization from atonnyshen (preserves all 318+ Taiwan fixes & extra entries)
-    for (const file of DICT_FILES) {
+    // Pass 1: Curated Taiwan localization from atonnyshen (preserves all Taiwan fixes & versioned page_v*.json entries)
+    for (const file of dictFiles) {
         const aSc = (atonnyshen && atonnyshen.dicts && atonnyshen.dicts[file]) || {};
         const aTw = (atonnyshen && atonnyshen.dictsTw && atonnyshen.dictsTw[file]) || {};
         for (const key of Object.keys(aTw)) {
@@ -321,7 +372,7 @@ function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
     const compiledOverrides = compilePersonalOverrides(overrides);
 
     // Pass 2: Net-new entries from qqxpee/antigravity2-cn, normalized with Taiwan glossary + personal overrides
-    for (const file of DICT_FILES) {
+    for (const file of dictFiles) {
         const qSc = (qqxpee && qqxpee.dicts && qqxpee.dicts[file]) || {};
         const qTw = (qqxpee && qqxpee.dictsTw && qqxpee.dictsTw[file]) || {};
         for (const key of Object.keys(qSc)) {
@@ -415,6 +466,7 @@ async function runSync({
         glossary,
         overrides
     });
+    const dictFiles = sortDictFiles(Object.keys(mergedTw));
 
     const currentRulesPath = path.join(repoRoot, 'rules', 'runtime_rules.json');
     const currentRules = loadJsonIfExists(currentRulesPath, null);
@@ -427,7 +479,7 @@ async function runSync({
         fs.mkdirSync(path.join(tmpDir, 'dicts'), { recursive: true });
         fs.mkdirSync(path.join(tmpDir, 'dicts_tw'), { recursive: true });
         fs.mkdirSync(path.join(tmpDir, 'rules'), { recursive: true });
-        for (const file of DICT_FILES) {
+        for (const file of dictFiles) {
             fs.writeFileSync(path.join(tmpDir, 'dicts', file), stringifyStableJson(mergedSc[file]));
             fs.writeFileSync(path.join(tmpDir, 'dicts_tw', file), stringifyStableJson(mergedTw[file]));
         }
@@ -449,7 +501,7 @@ async function runSync({
 
     // Detect actual content changes vs current repo files
     const changedDictFiles = [];
-    for (const file of DICT_FILES) {
+    for (const file of dictFiles) {
         const scPath = path.join(repoRoot, 'dicts', file);
         const twPath = path.join(repoRoot, 'dicts_tw', file);
         const nextSc = stringifyStableJson(mergedSc[file]);
@@ -491,7 +543,7 @@ async function runSync({
     };
 
     if (write) {
-        for (const file of DICT_FILES) {
+        for (const file of dictFiles) {
             fs.writeFileSync(path.join(repoRoot, 'dicts', file), stringifyStableJson(mergedSc[file]));
             fs.writeFileSync(path.join(repoRoot, 'dicts_tw', file), stringifyStableJson(mergedTw[file]));
         }
@@ -500,7 +552,7 @@ async function runSync({
         fs.writeFileSync(statePath, stringifyStableJson(nextState));
     }
 
-    const totalEntries = DICT_FILES.reduce((sum, f) => sum + Object.keys(mergedTw[f]).length, 0);
+    const totalEntries = dictFiles.reduce((sum, f) => sum + Object.keys(mergedTw[f]).length, 0);
     const report = {
         ok: true,
         written: write,

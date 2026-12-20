@@ -23,9 +23,18 @@ const {
     patchProvisionSplashJs,
     patchWizardHtmlJs,
     patchSshErrorTextJs,
+    patchRemoteDisconnectedPageJs,
+    patchRemoteSignInCallbackJs,
+    patchBrowserStreamCapturePageJs,
+    patchCablev2Js,
+    patchQrEncoderJs,
     patchComputerHudJs,
     patchComputerHudStateJs,
-    patchComputerHudAgentsJs
+    patchComputerHudAgentsJs,
+    patchComputerTrayJs,
+    patchComputerDesktopTrayControllerJs,
+    patchRemoteTextJs,
+    REMOTE_TEXT_TABLES
 } = require('./src/main_patches');
 
 // macOS 环境下自动补全 PATH，确保 codesign 等工具能被顺利找到
@@ -1079,7 +1088,7 @@ function install20(resourcesDir, noKill = false, staging = false, options = {}) 
         const translationJs = generateJs();
         const modifierMap = new Map([
             ['dist/preload.js', content => patchPreloadJs(content, translationJs, SIGNATURE_START, SIGNATURE_END)],
-            ['dist/utils.js', content => patchUtilsJs(content, SIGNATURE_START, SIGNATURE_END, USE_TW)],
+            ['dist/utils.js', content => patchUtilsJs(content, SIGNATURE_START, SIGNATURE_END)],
             ['dist/menu.js', content => patchMenuJs(content, USE_TW)],
             ['dist/tray.js', content => patchTrayJs(content, USE_TW)],
             ['dist/loadingOverlay.js', content => patchLoadingOverlayJs(content, USE_TW)],
@@ -1094,9 +1103,17 @@ function install20(resourcesDir, noKill = false, staging = false, options = {}) 
             ['dist/provisionSplash.js', content => patchProvisionSplashJs(content, USE_TW)],
             ['dist/ideInstall/wizardHtml.js', content => patchWizardHtmlJs(content, USE_TW)],
             ['dist/remote/sshErrorText.js', content => patchSshErrorTextJs(content, USE_TW)],
+            ['dist/remote/disconnectedPage.js', content => patchRemoteDisconnectedPageJs(content, USE_TW)],
+            ['dist/remote/signInCallback.js', content => patchRemoteSignInCallbackJs(content, USE_TW)],
+            ['dist/browserStream/capturePage.js', content => patchBrowserStreamCapturePageJs(content, USE_TW)],
+            ['dist/cablev2.js', content => patchCablev2Js(content, USE_TW)],
+            ['dist/qrEncoder.js', content => patchQrEncoderJs(content, USE_TW)],
             ['dist/computer/hud.js', content => patchComputerHudJs(content, USE_TW)],
             ['dist/computer/hudState.js', content => patchComputerHudStateJs(content, USE_TW)],
-            ['dist/computer/hudAgents.js', content => patchComputerHudAgentsJs(content, USE_TW)]
+            ['dist/computer/hudAgents.js', content => patchComputerHudAgentsJs(content, USE_TW)],
+            ['dist/computer/computerTray.js', content => patchComputerTrayJs(content, USE_TW)],
+            ['dist/computer/desktopTrayController.js', content => patchComputerDesktopTrayControllerJs(content, USE_TW)],
+            ...Object.keys(REMOTE_TEXT_TABLES).map(relPath => [relPath, content => patchRemoteTextJs(relPath, content, USE_TW)])
         ]);
 
         console.log(`[打包] 正在使用原生引擎生成并校验汉化候选包...`);
@@ -1112,7 +1129,7 @@ function install20(resourcesDir, noKill = false, staging = false, options = {}) 
             const checkFile = path.join(buildDir, path.basename(relPath));
             fs.writeFileSync(checkFile, buf);
             try {
-                child_process.execFileSync(process.execPath, ['--check', checkFile], { stdio: 'pipe' });
+                child_process.execFileSync(process.execPath, ['--check', checkFile], { stdio: 'pipe', windowsHide: true });
             } catch (syntaxErr) {
                 const detail = syntaxErr.stderr ? String(syntaxErr.stderr).trim() : syntaxErr.message;
                 throw new Error(`语法校验失败 (${relPath}): ${detail}`);
