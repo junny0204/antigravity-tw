@@ -280,60 +280,312 @@ async function loadUpstreamFromGitHub(repoSlug, branch = 'main', { includeEngine
     return { sha, dicts, dictsTw, engineHashes, runtimeRules };
 }
 
+function compileTermReplacements(overrides) {
+    if (!overrides || typeof overrides !== 'object' || !overrides.termReplacements || typeof overrides.termReplacements !== 'object') {
+        return [];
+    }
+    return Object.entries(overrides.termReplacements)
+        .filter(([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string')
+        .sort((a, b) => b[0].length - a[0].length);
+}
+
+function replaceTerms(text, termReplacements) {
+    if (typeof text !== 'string' || termReplacements.length === 0) return text;
+    let out = text;
+    for (const [from, to] of termReplacements) {
+        if (out.includes(from)) out = out.split(from).join(to);
+    }
+    return out;
+}
+
+function cloneJsonValue(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
+function isPlainObject(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+
+const ALLOWED_TOP_RULE_KEYS = new Set(['schemaVersion', 'protected', 'scopedMaps', 'dynamicRules', 'attrDynamicRules']);
+const ALLOWED_PROTECTED_RULE_KEYS = new Set(['lowerWordsExclude', 'modelEffortLabels', 'slashCommands']);
+const ALLOWED_SCOPED_RULE_KEYS = new Set(['swarm']);
+
 function applyPersonalOverridesToRules(rulesObj, overrides) {
     if (!rulesObj || typeof rulesObj !== 'object' || !overrides || typeof overrides !== 'object') return;
-    const termReplacements = overrides.termReplacements && typeof overrides.termReplacements === 'object'
-        ? Object.entries(overrides.termReplacements)
-            .filter(([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string')
-            .sort((a, b) => b[0].length - a[0].length)
-        : [];
+    const termReplacements = compileTermReplacements(overrides);
     if (termReplacements.length === 0) return;
-
-    const replaceTw = (text) => {
-        if (typeof text !== 'string') return text;
-        let out = text;
-        for (const [from, to] of termReplacements) {
-            if (out.includes(from)) out = out.split(from).join(to);
-        }
-        return out;
-    };
 
     if (rulesObj.scopedMaps && typeof rulesObj.scopedMaps === 'object') {
         for (const scope of Object.values(rulesObj.scopedMaps)) {
             if (!scope || typeof scope !== 'object') continue;
             for (const pair of Object.values(scope)) {
-                if (pair && typeof pair.tw === 'string') pair.tw = replaceTw(pair.tw);
+                if (pair && typeof pair.tw === 'string') pair.tw = replaceTerms(pair.tw, termReplacements);
             }
         }
     }
     for (const section of ['dynamicRules', 'attrDynamicRules']) {
         if (Array.isArray(rulesObj[section])) {
             for (const rule of rulesObj[section]) {
-                if (rule && typeof rule.tw === 'string') rule.tw = replaceTw(rule.tw);
+                if (rule && typeof rule.tw === 'string') rule.tw = replaceTerms(rule.tw, termReplacements);
             }
         }
     }
 }
 
-function mergeRuntimeRules(currentRules, upstreamRules, overrides = null) {
-    const base = upstreamRules
-        ? JSON.parse(JSON.stringify(upstreamRules))
-        : JSON.parse(JSON.stringify(currentRules || {}));
+function tryValidateSingleRule(sectionName, rule, allowedTerms) {
+    try {
+        validateRuntimeRulesObject({ schemaVersion: 1, [sectionName]: [rule] });
+    } catch (err) {
+        return { ok: false, reason: err.message };
+    }
+    const okText = validateTraditionalText(
+        rule.tw,
+        `sync-rule ${sectionName}[${rule.id}].tw`,
+        allowedTerms
+    );
+    if (!okText) {
+        return { ok: false, reason: 'Failed Taiwan terminology validation' };
+    }
+    return { ok: true, reason: null };
+}
 
-    // Preserve any local dynamicRules ids not yet in upstream (e.g. available-for-project)
-    if (currentRules && Array.isArray(currentRules.dynamicRules)) {
-        if (!Array.isArray(base.dynamicRules)) base.dynamicRules = [];
-        const existingIds = new Set(base.dynamicRules.map(r => r.id));
-        for (const rule of currentRules.dynamicRules) {
-            if (rule && rule.id && !existingIds.has(rule.id)) {
-                base.dynamicRules.push(rule);
-                existingIds.add(rule.id);
+function sanitizeProtectedSection(currentProtected, upstreamProtected, skippedRules) {
+    if (upstreamProtected === undefined) {
+        return isPlainObject(currentProtected) ? cloneJsonValue(currentProtected) : undefined;
+    }
+    if (!isPlainObject(upstreamProtected)) {
+        skippedRules.push({ section: 'protected', id: null, reason: 'protected must be a plain object' });
+        return isPlainObject(currentProtected) ? cloneJsonValue(currentProtected) : undefined;
+    }
+    const out = {};
+    for (const [key, list] of Object.entries(upstreamProtected)) {
+        if (!ALLOWED_PROTECTED_RULE_KEYS.has(key)) {
+            skippedRules.push({ section: 'protected', id: key, reason: `Unsupported protected key "${key}"` });
+            continue;
+        }
+        if (!Array.isArray(list)) {
+            skippedRules.push({ section: 'protected', id: key, reason: `protected.${key} must be an array` });
+            if (isPlainObject(currentProtected) && Array.isArray(currentProtected[key])) {
+                out[key] = cloneJsonValue(currentProtected[key]);
+            }
+            continue;
+        }
+        const validItems = [];
+        for (const item of list) {
+            if (typeof item === 'string' && item.trim() !== '' && item.length <= 200) {
+                if (validItems.length < 1000) validItems.push(item);
+            } else {
+                skippedRules.push({ section: `protected.${key}`, id: null, reason: 'Invalid protected entry' });
+            }
+        }
+        out[key] = validItems;
+    }
+    return out;
+}
+
+function sanitizeScopedMapsSection(currentScoped, upstreamScoped, termReplacements, allowedTerms, skippedRules) {
+    if (upstreamScoped === undefined) {
+        if (!isPlainObject(currentScoped)) return undefined;
+        const cloned = cloneJsonValue(currentScoped);
+        for (const scope of Object.values(cloned)) {
+            if (!isPlainObject(scope)) continue;
+            for (const pair of Object.values(scope)) {
+                if (pair && typeof pair.tw === 'string') pair.tw = replaceTerms(pair.tw, termReplacements);
+            }
+        }
+        return cloned;
+    }
+    if (!isPlainObject(upstreamScoped)) {
+        skippedRules.push({ section: 'scopedMaps', id: null, reason: 'scopedMaps must be a plain object' });
+        return isPlainObject(currentScoped) ? cloneJsonValue(currentScoped) : undefined;
+    }
+    const out = {};
+    for (const [scopeName, entries] of Object.entries(upstreamScoped)) {
+        if (!ALLOWED_SCOPED_RULE_KEYS.has(scopeName)) {
+            skippedRules.push({ section: 'scopedMaps', id: scopeName, reason: `Unsupported scopedMaps scope "${scopeName}"` });
+            continue;
+        }
+        const prevScope = isPlainObject(currentScoped) && isPlainObject(currentScoped[scopeName])
+            ? currentScoped[scopeName]
+            : {};
+        if (!isPlainObject(entries)) {
+            skippedRules.push({ section: 'scopedMaps', id: scopeName, reason: `scopedMaps.${scopeName} must be a plain object` });
+            out[scopeName] = cloneJsonValue(prevScope);
+            continue;
+        }
+        const cleanScope = {};
+        for (const [k, rawPair] of Object.entries(entries)) {
+            const candidate = isPlainObject(rawPair) ? cloneJsonValue(rawPair) : null;
+            if (candidate && typeof candidate.tw === 'string') {
+                candidate.tw = replaceTerms(candidate.tw, termReplacements);
+            }
+            let valid = false;
+            let reason = `Invalid scopedMaps.${scopeName}["${k}"]`;
+            if (candidate && k && k.length <= 200) {
+                try {
+                    validateRuntimeRulesObject({ schemaVersion: 1, scopedMaps: { [scopeName]: { [k]: candidate } } });
+                    if (validateTraditionalText(candidate.tw, `sync-rule scopedMaps.${scopeName}["${k}"].tw`, allowedTerms)) {
+                        valid = true;
+                    } else {
+                        reason = 'Failed Taiwan terminology validation';
+                    }
+                } catch (err) {
+                    reason = err.message;
+                }
+            }
+            if (valid) {
+                cleanScope[k] = candidate;
+            } else {
+                skippedRules.push({ section: `scopedMaps.${scopeName}`, id: k, reason });
+                if (isPlainObject(prevScope[k])) {
+                    const fallback = cloneJsonValue(prevScope[k]);
+                    if (typeof fallback.tw === 'string') fallback.tw = replaceTerms(fallback.tw, termReplacements);
+                    if (validateTraditionalText(fallback.tw, `sync-rule fallback scopedMaps.${scopeName}["${k}"].tw`, allowedTerms)) {
+                        cleanScope[k] = fallback;
+                    }
+                }
+            }
+        }
+        out[scopeName] = cleanScope;
+    }
+    return out;
+}
+
+function sanitizeRuleListSection(sectionName, currentList, upstreamList, preserveExtraLocal, termReplacements, allowedTerms, skippedRules) {
+    const prevList = Array.isArray(currentList) ? currentList : [];
+    const prevById = new Map();
+    for (const rule of prevList) {
+        if (rule && typeof rule.id === 'string' && !prevById.has(rule.id)) {
+            prevById.set(rule.id, rule);
+        }
+    }
+    const sourceList = upstreamList === undefined ? prevList : upstreamList;
+    if (!Array.isArray(sourceList)) {
+        skippedRules.push({ section: sectionName, id: null, reason: `${sectionName} must be an array` });
+        return cloneJsonValue(prevList);
+    }
+
+    const out = [];
+    const seenIds = new Set();
+    const skippedIds = new Set();
+    for (const rawRule of sourceList) {
+        if (!isPlainObject(rawRule)) {
+            skippedRules.push({ section: sectionName, id: null, reason: 'Rule must be a plain object' });
+            continue;
+        }
+        const candidate = cloneJsonValue(rawRule);
+        if (typeof candidate.tw === 'string') {
+            candidate.tw = replaceTerms(candidate.tw, termReplacements);
+        }
+        const ruleId = typeof candidate.id === 'string' ? candidate.id : null;
+        if (ruleId && seenIds.has(ruleId)) {
+            skippedRules.push({ section: sectionName, id: ruleId, reason: `Duplicate rule id "${ruleId}"` });
+            continue;
+        }
+        const check = tryValidateSingleRule(sectionName, candidate, allowedTerms);
+        if (check.ok) {
+            out.push(candidate);
+            seenIds.add(candidate.id);
+        } else {
+            skippedRules.push({ section: sectionName, id: ruleId, reason: check.reason });
+            if (ruleId) {
+                skippedIds.add(ruleId);
+                if (prevById.has(ruleId) && !seenIds.has(ruleId)) {
+                    const fallback = cloneJsonValue(prevById.get(ruleId));
+                    if (typeof fallback.tw === 'string') fallback.tw = replaceTerms(fallback.tw, termReplacements);
+                    if (tryValidateSingleRule(sectionName, fallback, allowedTerms).ok) {
+                        out.push(fallback);
+                        seenIds.add(fallback.id);
+                    }
+                }
             }
         }
     }
-    applyPersonalOverridesToRules(base, overrides);
+
+    if (preserveExtraLocal) {
+        for (const rule of prevList) {
+            if (!rule || typeof rule.id !== 'string' || seenIds.has(rule.id) || skippedIds.has(rule.id)) continue;
+            const candidate = cloneJsonValue(rule);
+            if (typeof candidate.tw === 'string') candidate.tw = replaceTerms(candidate.tw, termReplacements);
+            if (tryValidateSingleRule(sectionName, candidate, allowedTerms).ok) {
+                out.push(candidate);
+                seenIds.add(candidate.id);
+            }
+        }
+    }
+    return out;
+}
+
+function mergeRuntimeRulesWithReport(currentRules, upstreamRules, overrides = null) {
+    const skippedRules = [];
+    const termReplacements = compileTermReplacements(overrides);
+    const { allowedTerms } = compilePersonalOverrides(overrides);
+
+    const hasUpstream = upstreamRules !== null && upstreamRules !== undefined;
+    const prev = isPlainObject(currentRules) ? currentRules : {};
+    let src = hasUpstream ? upstreamRules : prev;
+
+    if (hasUpstream && (!isPlainObject(upstreamRules) || upstreamRules.schemaVersion !== 1)) {
+        skippedRules.push({
+            section: 'root',
+            id: null,
+            reason: !isPlainObject(upstreamRules)
+                ? 'Upstream runtime rules must be a plain object'
+                : `Unsupported runtime rules schemaVersion "${upstreamRules.schemaVersion}"`
+        });
+        src = prev;
+    }
+
+    const base = { schemaVersion: 1 };
+    for (const key of Object.keys(src)) {
+        if (!ALLOWED_TOP_RULE_KEYS.has(key)) {
+            skippedRules.push({ section: 'topLevel', id: key, reason: `Unsupported top-level key "${key}"` });
+        }
+    }
+
+    const sanitizedProtected = sanitizeProtectedSection(prev.protected, src.protected, skippedRules);
+    if (sanitizedProtected !== undefined) base.protected = sanitizedProtected;
+
+    const sanitizedScoped = sanitizeScopedMapsSection(
+        prev.scopedMaps,
+        src.scopedMaps,
+        termReplacements,
+        allowedTerms,
+        skippedRules
+    );
+    if (sanitizedScoped !== undefined) base.scopedMaps = sanitizedScoped;
+
+    if (src.dynamicRules !== undefined || prev.dynamicRules !== undefined) {
+        base.dynamicRules = sanitizeRuleListSection(
+            'dynamicRules',
+            prev.dynamicRules,
+            src.dynamicRules,
+            true,
+            termReplacements,
+            allowedTerms,
+            skippedRules
+        );
+    }
+    if (src.attrDynamicRules !== undefined || prev.attrDynamicRules !== undefined) {
+        base.attrDynamicRules = sanitizeRuleListSection(
+            'attrDynamicRules',
+            prev.attrDynamicRules,
+            src.attrDynamicRules,
+            false,
+            termReplacements,
+            allowedTerms,
+            skippedRules
+        );
+    }
+
     validateRuntimeRulesObject(base);
-    return base;
+    return { rules: base, skippedRules };
+}
+
+function mergeRuntimeRules(currentRules, upstreamRules, overrides = null) {
+    return mergeRuntimeRulesWithReport(currentRules, upstreamRules, overrides).rules;
 }
 
 function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
@@ -350,6 +602,9 @@ function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
         mergedTw[file] = {};
     }
 
+    const compiledOverrides = compilePersonalOverrides(overrides);
+    const skippedPass1 = new Map();
+
     // Pass 1: Curated Taiwan localization from atonnyshen (preserves all Taiwan fixes & versioned page_v*.json entries)
     for (const file of dictFiles) {
         const aSc = (atonnyshen && atonnyshen.dicts && atonnyshen.dicts[file]) || {};
@@ -362,14 +617,22 @@ function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
             const scVal = typeof aSc[key] === 'string' && aSc[key].trim() ? aSc[key] : aTw[key];
             const twVal = aTw[key];
             if (typeof twVal !== 'string' || !twVal.trim()) continue;
+            const candidateTw = applyPersonalOverrideToValue(key, twVal, compiledOverrides);
+            const ok = validateTraditionalText(
+                candidateTw,
+                `sync-candidate atonnyshen ${file}["${key}"]`,
+                compiledOverrides.allowedTerms
+            );
+            if (!ok) {
+                skippedPass1.set(norm || key, { source: 'atonnyshen', file, key, sc: scVal, candidateTw });
+                continue;
+            }
             mergedSc[file][key] = scVal;
-            mergedTw[file][key] = twVal;
+            mergedTw[file][key] = candidateTw;
             seenRaw.add(key);
             if (norm) seenNorm.add(norm);
         }
     }
-
-    const compiledOverrides = compilePersonalOverrides(overrides);
 
     // Pass 2: Net-new entries from qqxpee/antigravity2-cn, normalized with Taiwan glossary + personal overrides
     for (const file of dictFiles) {
@@ -393,7 +656,7 @@ function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
                 compiledOverrides.allowedTerms
             );
             if (!ok) {
-                skippedNeedsReview.push({ file, key, sc: scVal, candidateTw });
+                skippedNeedsReview.push({ source: 'qqxpee', file, key, sc: scVal, candidateTw });
                 continue;
             }
 
@@ -401,8 +664,13 @@ function mergeDictionaries({ qqxpee, atonnyshen, glossary, overrides }) {
             mergedTw[file][key] = candidateTw;
             seenRaw.add(key);
             if (norm) seenNorm.add(norm);
+            skippedPass1.delete(norm || key);
             addedFromQqxpee.push({ file, key, tw: candidateTw });
         }
+    }
+
+    for (const item of skippedPass1.values()) {
+        skippedNeedsReview.push(item);
     }
 
     // Pass 3: User's personal terminology overrides (always win across Pass 1 & Pass 2)
@@ -470,7 +738,11 @@ async function runSync({
 
     const currentRulesPath = path.join(repoRoot, 'rules', 'runtime_rules.json');
     const currentRules = loadJsonIfExists(currentRulesPath, null);
-    const mergedRules = mergeRuntimeRules(currentRules, atonnyshen.runtimeRules, overrides);
+    const { rules: mergedRules, skippedRules: skippedRulesNeedsReview } = mergeRuntimeRulesWithReport(
+        currentRules,
+        atonnyshen.runtimeRules,
+        overrides
+    );
 
     // Validate complete candidate in temp dir before touching real repo files
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agtw-sync-verify-'));
@@ -521,10 +793,11 @@ async function runSync({
         : [];
     const engineChanged = changedEngineFiles.length > 0;
     const dictChanged = changedDictFiles.length > 0 || rulesChanged;
-    const needsReview = engineChanged || skippedNeedsReview.length > 0;
+    const hasSkippedItems = skippedNeedsReview.length > 0 || skippedRulesNeedsReview.length > 0;
+    const needsReview = engineChanged || hasSkippedItems;
 
     const currentTranslationVersion = (prevState && prevState.translationVersion) || pkg.version || '1.0.0';
-    const nextTranslationVersion = (bumpTranslationVersion && dictChanged && !needsReview)
+    const nextTranslationVersion = (bumpTranslationVersion && dictChanged && !engineChanged)
         ? bumpPatchSemver(currentTranslationVersion)
         : currentTranslationVersion;
 
@@ -564,10 +837,12 @@ async function runSync({
         addedFromQqxpee,
         skippedNeedsReviewCount: skippedNeedsReview.length,
         skippedNeedsReview,
+        skippedRulesNeedsReviewCount: skippedRulesNeedsReview.length,
+        skippedRulesNeedsReview,
         engineChanged,
         changedEngineFiles,
         needsReview,
-        autoPublishAllowed: Boolean(repoConfig.autoPublishDictRelease && dictChanged && !needsReview),
+        autoPublishAllowed: Boolean(repoConfig.autoPublishDictRelease && dictChanged && !engineChanged),
         previousTranslationVersion: currentTranslationVersion,
         nextTranslationVersion,
         qqxpeeSha: qqxpee.sha,
@@ -607,6 +882,7 @@ module.exports = {
     applyPersonalOverrides,
     mergeDictionaries,
     mergeRuntimeRules,
+    mergeRuntimeRulesWithReport,
     diffEngineHashes,
     bumpPatchSemver,
     runSync

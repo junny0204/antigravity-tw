@@ -12,6 +12,7 @@ const {
     applyTwGlossary,
     mergeDictionaries,
     mergeRuntimeRules,
+    mergeRuntimeRulesWithReport,
     diffEngineHashes,
     bumpPatchSemver,
     runSync
@@ -256,4 +257,140 @@ test('mergeDictionaries dynamically discovers versioned page_v*.json files and d
     assert.equal(res.skippedNeedsReview.length, 0, 'atonnyshen page_v242.json entry must deduplicate qqxpee passive-voice duplicate');
     assert.equal(res.mergedTw['page_v242.json']['Microphone access denied.'], '麥克風存取權限已遭拒絕。');
     assert.equal('Microphone access denied.' in (res.mergedTw['page_main.json'] || {}), false);
+});
+
+test('mergeRuntimeRulesWithReport isolates unsupported transforms, preserves prior working rules, and guards root schemaVersion', () => {
+    const current = {
+        schemaVersion: 1,
+        protected: { lowerWordsExclude: [], modelEffortLabels: [], slashCommands: [] },
+        scopedMaps: { swarm: { Render: { sc: '渲染', tw: '算繪' } } },
+        dynamicRules: [
+            { id: 'keep-me', pattern: '^Keep\\s+(\\d+)$', flags: 'i', sc: '保留 {1}', tw: '保留 {1}' },
+            { id: 'upgraded-bad', pattern: '^Foo\\s+(\\d+)$', flags: 'i', sc: '舊 {1}', tw: '舊 {1}' }
+        ],
+        attrDynamicRules: []
+    };
+    const upstream = {
+        schemaVersion: 1,
+        unknownSection: { ignored: true },
+        protected: { lowerWordsExclude: ['ok', ''], modelEffortLabels: [], slashCommands: [], extraKey: ['x'] },
+        scopedMaps: { swarm: { Render: { sc: '渲染', tw: '算繪' } }, unknownScope: { A: { sc: '甲', tw: '甲' } } },
+        dynamicRules: [
+            { id: 'keep-me', pattern: '^Keep\\s+(\\d+)$', flags: 'i', sc: '保留 {1}', tw: '保留 {1}' },
+            { id: 'upgraded-bad', pattern: '^Foo\\s+(\\d+)$', flags: 'i', transforms: { '1': 'futureTransform' }, sc: '新 {1}', tw: '新 {1}' },
+            { id: 'brand-new-bad', pattern: '^Bar\\s+(\\d+)$', flags: 'i', transforms: { '1': 'futureTransform' }, sc: '錯 {1}', tw: '錯 {1}' },
+            { id: 'brand-new-good', pattern: '^Baz\\s+(\\d+)$', flags: 'i', sc: '好 {1}', tw: '好 {1}' },
+            { id: 'bad-tw-rule', pattern: '^Qux\\s+(\\d+)$', flags: 'i', sc: '软件 {1}', tw: '軟件 {1}' }
+        ],
+        attrDynamicRules: []
+    };
+
+    const { rules, skippedRules } = mergeRuntimeRulesWithReport(current, upstream, { termReplacements: { '算繪': '渲染' } });
+    assert.equal(rules.scopedMaps.swarm.Render.tw, '渲染');
+    const ids = rules.dynamicRules.map(r => r.id);
+    assert.ok(ids.includes('keep-me'));
+    assert.ok(ids.includes('brand-new-good'));
+    assert.equal(rules.dynamicRules.find(r => r.id === 'upgraded-bad').tw, '舊 {1}', 'must fall back to previous valid rule');
+    assert.equal(ids.includes('brand-new-bad'), false);
+    assert.equal(ids.includes('bad-tw-rule'), false);
+    assert.equal(Object.hasOwn(rules, 'unknownSection'), false);
+    assert.equal(skippedRules.length >= 5, true);
+
+    const badRoot = mergeRuntimeRulesWithReport(current, { schemaVersion: 2, dynamicRules: [] }, { termReplacements: { '算繪': '渲染' } });
+    assert.equal(badRoot.rules.schemaVersion, 1);
+    assert.equal(badRoot.rules.dynamicRules.length, 2);
+    assert.equal(badRoot.skippedRules[0].section, 'root');
+});
+
+test('mergeDictionaries validates Pass 1 entries and allows clean Pass 2 rescue', () => {
+    const glossary = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'config', 'tw_glossary.json'), 'utf8'));
+    const res = mergeDictionaries({
+        atonnyshen: {
+            dicts: { 'common.json': { 'Software': '软件', 'Broken Only': '软体坏词' } },
+            dictsTw: { 'common.json': { 'Software': '軟件', 'Broken Only': '软体坏词' } }
+        },
+        qqxpee: {
+            dicts: { 'common.json': { 'Software': '软件', 'Bad Term': '该操作已被拒绝' } },
+            dictsTw: { 'common.json': { 'Software': '軟體', 'Bad Term': '該操作已被拒絕' } }
+        },
+        glossary,
+        overrides: { allowForbiddenTerms: [], termReplacements: {}, exactOverrides: {} }
+    });
+    assert.equal(res.mergedTw['common.json']['Software'], '軟體', 'clean qqxpee entry must rescue rejected atonnyshen entry');
+    assert.equal(Object.hasOwn(res.mergedTw['common.json'], 'Broken Only'), false);
+    assert.equal(Object.hasOwn(res.mergedTw['common.json'], 'Bad Term'), false);
+    assert.equal(res.skippedNeedsReview.length, 2);
+    assert.deepEqual(res.skippedNeedsReview.map(x => x.key).sort(), ['Bad Term', 'Broken Only']);
+});
+
+test('runSync still auto-publishes valid dict updates when isolated rule/entry items are skipped', async (t) => {
+    const root = makeTempDir(t);
+    const qDir = path.join(root, 'qqxpee');
+    const aDir = path.join(root, 'atonnyshen');
+    const projDir = path.join(root, 'project');
+
+    const dictFiles = ['common.json', 'menu_nav.json', 'page_agents.json', 'page_main.json', 'page_mcp_knowledge.json', 'page_settings.json'];
+    for (const base of [qDir, aDir, projDir]) {
+        fs.mkdirSync(path.join(base, 'dicts'), { recursive: true });
+        fs.mkdirSync(path.join(base, 'dicts_tw'), { recursive: true });
+        for (const f of dictFiles) {
+            fs.writeFileSync(path.join(base, 'dicts', f), JSON.stringify({ [`Init ${f}`]: `初始 ${f}` }, null, 2));
+            fs.writeFileSync(path.join(base, 'dicts_tw', f), JSON.stringify({ [`Init ${f}`]: `初始 ${f}` }, null, 2));
+        }
+    }
+    fs.mkdirSync(path.join(qDir, 'src'), { recursive: true });
+    for (const rel of ['localization_engine.js', 'src/asar_patcher.js', 'src/main_patches.js', 'src/preload_runtime.js']) {
+        fs.writeFileSync(path.join(qDir, rel), `// ${rel} v1`);
+    }
+    const baseRules = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'rules', 'runtime_rules.json'), 'utf8'));
+    fs.mkdirSync(path.join(aDir, 'rules'), { recursive: true });
+    fs.mkdirSync(path.join(projDir, 'rules'), { recursive: true });
+    fs.writeFileSync(path.join(projDir, 'rules', 'runtime_rules.json'), JSON.stringify(baseRules, null, 2));
+    const upstreamRules = JSON.parse(JSON.stringify(baseRules));
+    upstreamRules.dynamicRules.push({
+        id: 'future-transform-rule',
+        pattern: '^Future\\s+(\\d+)$',
+        flags: 'i',
+        transforms: { '1': 'notSupportedYet' },
+        sc: '未来 {1}',
+        tw: '未來 {1}'
+    });
+    fs.writeFileSync(path.join(aDir, 'rules', 'runtime_rules.json'), JSON.stringify(upstreamRules, null, 2));
+    fs.mkdirSync(path.join(projDir, 'config'), { recursive: true });
+    for (const cfgFile of ['repo.config.json', 'tw_glossary.json', 'tw_overrides.json']) {
+        fs.copyFileSync(path.join(REPO_ROOT, 'config', cfgFile), path.join(projDir, 'config', cfgFile));
+    }
+    fs.writeFileSync(path.join(projDir, 'package.json'), JSON.stringify({ version: '1.1.0' }));
+
+    fs.writeFileSync(path.join(qDir, 'dicts', 'common.json'), JSON.stringify({
+        'Init common.json': '初始 common.json',
+        'Valid New Item': '管理许可证',
+        'Invalid Mainland Item': '请求已被拒绝'
+    }, null, 2));
+    fs.writeFileSync(path.join(qDir, 'dicts_tw', 'common.json'), JSON.stringify({
+        'Init common.json': '初始 common.json',
+        'Valid New Item': '管理許可證',
+        'Invalid Mainland Item': '請求已被拒絕'
+    }, null, 2));
+
+    const result = await runSync({
+        repoRoot: projDir,
+        write: true,
+        bumpTranslationVersion: true,
+        qqxpeeDir: qDir,
+        atonnyshenDir: aDir
+    });
+    assert.equal(result.dictChanged, true);
+    assert.equal(result.engineChanged, false);
+    assert.equal(result.skippedNeedsReviewCount, 1);
+    assert.equal(result.skippedRulesNeedsReviewCount, 1);
+    assert.equal(result.needsReview, true);
+    assert.equal(result.autoPublishAllowed, true, 'isolated skipped items must not block auto-publish of valid dicts');
+    assert.equal(result.nextTranslationVersion, '1.1.1');
+
+    const writtenTw = JSON.parse(fs.readFileSync(path.join(projDir, 'dicts_tw', 'common.json'), 'utf8'));
+    assert.equal(writtenTw['Valid New Item'], '管理授權');
+    assert.equal(Object.hasOwn(writtenTw, 'Invalid Mainland Item'), false);
+    const writtenRules = JSON.parse(fs.readFileSync(path.join(projDir, 'rules', 'runtime_rules.json'), 'utf8'));
+    assert.equal(writtenRules.dynamicRules.some(r => r.id === 'future-transform-rule'), false);
 });

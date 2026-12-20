@@ -57,15 +57,23 @@ jobs:
         run: |
           node - <<'EOF'
           const fs = require('node:fs');
+          const path = require('node:path');
           const report = JSON.parse(fs.readFileSync('sync-report.json', 'utf8'));
           const cfg = JSON.parse(fs.readFileSync('config/repo.config.json', 'utf8'));
           const forcePr = process.env.FORCE_PR === 'true';
+          const autoPublish = Boolean(report.autoPublishAllowed && !forcePr);
+          const skippedEntries = Array.isArray(report.skippedNeedsReview) ? report.skippedNeedsReview : [];
+          const skippedRules = Array.isArray(report.skippedRulesNeedsReview) ? report.skippedRulesNeedsReview : [];
+          const openReviewPr = Boolean(!autoPublish && (report.engineChanged || skippedRules.length > 0 || (report.dictChanged && forcePr)));
           const out = process.env.GITHUB_OUTPUT;
           const lines = [
             `dict_changed=${report.dictChanged}`,
             `engine_changed=${report.engineChanged}`,
             `needs_review=${report.needsReview}`,
-            `auto_publish=${report.autoPublishAllowed && !forcePr}`,
+            `auto_publish=${autoPublish}`,
+            `open_review_pr=${openReviewPr}`,
+            `skipped_entries_count=${skippedEntries.length}`,
+            `skipped_rules_count=${skippedRules.length}`,
             `next_version=${report.nextTranslationVersion}`,
             `asset_prefix=${cfg.assetPrefix}`,
             `min_engine=${cfg.minEngineVersion}`,
@@ -76,6 +84,64 @@ jobs:
           ];
           fs.appendFileSync(out, lines.join('\n') + '\n');
           console.log(lines.join('\n'));
+
+          const sanitize = (s) => String(s ?? '').replace(/[\r\n]+/g, ' ').replace(/`/g, "'").slice(0, 140);
+          const skippedSections = [];
+          if (skippedRules.length > 0) {
+            skippedSections.push(
+              `### 已自動略過的不相容規則 (${skippedRules.length})`,
+              ...skippedRules.slice(0, 10).map(r => `- \`${sanitize(r.section)}\` / \`${sanitize(r.id || '(no-id)')}\`: ${sanitize(r.reason)}`)
+            );
+            if (skippedRules.length > 10) skippedSections.push(`- ...其餘 ${skippedRules.length - 10} 條`);
+          }
+          if (skippedEntries.length > 0) {
+            skippedSections.push(
+              `### 已自動略過的待審詞條 (${skippedEntries.length})`,
+              ...skippedEntries.slice(0, 10).map(e => `- \`${sanitize(e.source || 'unknown')}\` \`${sanitize(e.file)}\`: \`${sanitize(e.key)}\``)
+            );
+            if (skippedEntries.length > 10) skippedSections.push(`- ...其餘 ${skippedEntries.length - 10} 條`);
+          }
+
+          const tag = `v${report.nextTranslationVersion}`;
+          const releaseNotes = [
+            '自動同步上游詞庫並通過台灣用語校訂與回歸測試。',
+            '',
+            `- Upstream \`qqxpee/antigravity2-cn\`: \`${report.qqxpeeSha}\``,
+            `- Upstream \`atonnyshen/antigravity2-TW\`: \`${report.atonnyshenSha}\``,
+            `- 相容核心引擎版本：\`${cfg.minEngineVersion}\` ~ \`${cfg.maxEngineVersion}\``,
+            `- 僅含純翻譯資料包（\`${cfg.assetPrefix}-${tag}.zip\`），Windows / macOS 背景守護將於開機登入或每週排程驗證 SHA-256 後自動套用。`,
+            ...(skippedSections.length ? ['', ...skippedSections] : [])
+          ].join('\n');
+
+          const prBody = [
+            '## 上游更新檢視通知',
+            '',
+            `- **qqxpee/antigravity2-cn**: \`${report.qqxpeeSha}\``,
+            `- **atonnyshen/antigravity2-TW**: \`${report.atonnyshenSha}\``,
+            `- **核心引擎程式碼變動**: \`${report.engineChanged}\` (${(report.changedEngineFiles || []).join(', ') || '無'})`,
+            `- **已略過待審詞條 / 不相容規則**: ${skippedEntries.length} / ${skippedRules.length}`,
+            ...(skippedSections.length ? ['', ...skippedSections] : []),
+            '',
+            '### 說明',
+            '為確保安全性，本工作流程**不會**自動覆寫可執行 JavaScript 引擎檔案。若上方顯示核心引擎有變動或不相容規則，請先檢視上游 commit 差異並手動整合後再合併發布。'
+          ].join('\n');
+
+          const runnerTemp = process.env.RUNNER_TEMP || '.';
+          fs.writeFileSync(path.join(runnerTemp, 'release-notes.md'), releaseNotes + '\n');
+          fs.writeFileSync(path.join(runnerTemp, 'pr-body.md'), prBody + '\n');
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            const summary = [
+              '## Upstream Sync 摘要',
+              `- dictChanged: \`${report.dictChanged}\``,
+              `- engineChanged: \`${report.engineChanged}\``,
+              `- autoPublish: \`${autoPublish}\``,
+              `- skippedEntries: \`${skippedEntries.length}\``,
+              `- skippedRules: \`${skippedRules.length}\``,
+              ...(skippedSections.length ? ['', ...skippedSections] : [])
+            ].join('\n');
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + '\n');
+          }
           EOF
 
       - name: Auto-publish verified pure-translation Release (dict-only update)
@@ -86,8 +152,6 @@ jobs:
           ASSET_PREFIX: ${{ steps.decide.outputs.asset_prefix }}
           MIN_ENGINE: ${{ steps.decide.outputs.min_engine }}
           MAX_ENGINE: ${{ steps.decide.outputs.max_engine }}
-          QQ_SHA: ${{ steps.decide.outputs.qqxpee_sha }}
-          AT_SHA: ${{ steps.decide.outputs.atonnyshen_sha }}
         run: |
           set -euo pipefail
           TAG="v${VER}"
@@ -113,12 +177,7 @@ jobs:
           gh release create "${TAG}" "${ASSET_FILE}" \
             --draft \
             --title "zh-TW Translation Pack ${TAG}" \
-            --notes "自動同步上游詞庫並通過台灣用語校訂與回歸測試。
-
-          - Upstream \`qqxpee/antigravity2-cn\`: \`${QQ_SHA}\`
-          - Upstream \`atonnyshen/antigravity2-TW\`: \`${AT_SHA}\`
-          - 相容核心引擎版本：\`${MIN_ENGINE}\` ~ \`${MAX_ENGINE}\`
-          - 僅含純翻譯資料包（\`${ASSET_PREFIX}-${TAG}.zip\`），Windows / macOS 背景守護將於開機登入或每週排程驗證 SHA-256 後自動套用。"
+            --notes-file "$RUNNER_TEMP/release-notes.md"
 
           mkdir -p "$RUNNER_TEMP/preflight"
           for attempt in 1 2 3 4 5; do
@@ -138,16 +197,11 @@ jobs:
           gh release edit "${TAG}" --draft=false
           echo "Published verified pure-translation release ${TAG}."
 
-      - name: Open Pull Request for human review (engine change or manual review needed)
-        if: |
-          steps.decide.outputs.auto_publish != 'true' &&
-          (steps.decide.outputs.dict_changed == 'true' || steps.decide.outputs.engine_changed == 'true' || steps.decide.outputs.needs_review == 'true')
+      - name: Open Pull Request for human review (engine change or incompatible rules)
+        if: steps.decide.outputs.open_review_pr == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           QQ_SHA: ${{ steps.decide.outputs.qqxpee_sha }}
-          AT_SHA: ${{ steps.decide.outputs.atonnyshen_sha }}
-          ENGINE_CHANGED: ${{ steps.decide.outputs.engine_changed }}
-          CHANGED_ENGINE_FILES: ${{ steps.decide.outputs.changed_engine_files }}
         run: |
           set -euo pipefail
           BRANCH="upstream-sync/review"
@@ -156,28 +210,16 @@ jobs:
           git checkout -B "${BRANCH}"
           git add dicts dicts_tw rules config/upstream_state.json
           if git diff --cached --quiet; then
-            git commit --allow-empty -m "chore(sync): upstream engine update detected (${QQ_SHA:0:7})"
+            git commit --allow-empty -m "chore(sync): upstream review needed (${QQ_SHA:0:7})"
           else
             git commit -m "chore(sync): upstream sync requiring review (${QQ_SHA:0:7})"
           fi
           git push --force origin "${BRANCH}"
 
-          PR_BODY=$(cat <<EOF
-          ## 上游更新檢視通知
-
-          - **qqxpee/antigravity2-cn**: \`${QQ_SHA}\`
-          - **atonnyshen/antigravity2-TW**: \`${AT_SHA}\`
-          - **核心引擎程式碼變動**: \`${ENGINE_CHANGED}\` (${CHANGED_ENGINE_FILES:-無})
-
-          ### 說明
-          為確保安全性，本工作流程**不會**自動覆寫可執行 JavaScript 引擎檔案。若上方顯示核心引擎有變動，請先檢視上游 commit 差異並手動整合後再合併發布。
-          EOF
-          )
-
           if gh pr view "${BRANCH}" >/dev/null 2>&1; then
-            gh pr edit "${BRANCH}" --title "chore(sync): 上游更新待審核 (${QQ_SHA:0:7})" --body "${PR_BODY}"
+            gh pr edit "${BRANCH}" --title "chore(sync): 上游更新待審核 (${QQ_SHA:0:7})" --body-file "$RUNNER_TEMP/pr-body.md"
           else
             gh pr create --base main --head "${BRANCH}" \
               --title "chore(sync): 上游更新待審核 (${QQ_SHA:0:7})" \
-              --body "${PR_BODY}"
+              --body-file "$RUNNER_TEMP/pr-body.md"
           fi
