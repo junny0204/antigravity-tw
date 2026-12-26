@@ -39,5 +39,15 @@
   "Remove bundle": "移除套件组合",
   "Enable recommended skills": "启用推荐技能",
   "Skill download success": "技能下载成功",
-  "Error fetching available skills:": "获取可用技能列表时发生错误："
+  "Error fetching available skills:": "获取可用技能列表时发生错误：",
+  "Ask the agent to view, update, or delete saved memories.": "让智能体查看、更新或删除已保存的记忆。",
+  "Browser tools are disabled in the Gemini app.": "Gemini 应用中已禁用浏览器工具。",
+  "Browser tools are disabled in this conversation.": "此会话中已禁用浏览器工具。",
+  "Browser tools are not available in the Gemini app.": "Gemini 应用中浏览器工具不可用。",
+  "Browser tools aren't available in this conversation.": "此会话中浏览器工具不可用。",
+  "Cancel active turn and send now": "取消当前轮次并立即发送",
+  "More send options": "更多发送选项",
+  "Send after current turn finishes": "在当前轮次结束后发送",
+  "Stop all": "全部停止",
+  "Upload skill": "上传技能"
 }
